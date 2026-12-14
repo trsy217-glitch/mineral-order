@@ -259,6 +259,29 @@ body{font-family:'Noto Sans KR',sans-serif;background:linear-gradient(160deg,#e8
     </div>
   </div>
 
+  <div class="card" style="border:2px dashed #ff9800;background:#fff8f0">
+    <div class="section-title"><span class="icon">🎁</span>추천인 이벤트 <span style="font-size:13px;color:#90a4ae;font-weight:400">(추천받아 주문하는 경우에만 작성)</span></div>
+    <div class="field-msg" style="color:#e65100;margin:-4px 0 14px;line-height:1.5">신규 지갑으로 주문하면서 추천인을 적으면, <b>추천인에게 1,000 USDT당 미네랄 2병</b>을 보내드립니다 (2,000→4병, 3,000→6병). 추천인 보상은 주문자 배송과 <b>별도로</b> 발송되므로, 추천인이 받을 주소·연락처를 함께 적어주세요.</div>
+    <div class="form-row two">
+      <div class="form-group"><label>추천인 이름</label><input type="text" id="referrer" placeholder="추천해주신 분 이름"></div>
+      <div class="form-group"><label>추천인 연락처</label><input type="tel" id="referrerPhone" inputmode="tel" placeholder="010-0000-0000" maxlength="13" oninput="formatPhone(this)"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>추천인 기존 지갑주소 <span style="color:#90a4ae;font-weight:400">(기존 주문자 확인용)</span></label>
+        <input type="text" id="referrerWallet" placeholder="추천인이 전에 주문할 때 사용한 0x 지갑 주소" oninput="cleanHashInput(this, 'wallet')">
+        <div class="field-msg" style="color:#90a4ae">추천인이 기존 주문자임을 확인하는 용도입니다.</div>
+      </div>
+    </div>
+    <div class="form-row two">
+      <div class="form-group sm"><label>추천인 우편번호</label><input type="text" id="referrerPostcode" inputmode="numeric" placeholder="예: 06236"></div>
+      <div class="form-group lg"><label>추천인 받을 주소</label><input type="text" id="referrerAddr" placeholder="추천인이 보상을 받을 도로명/지번 주소"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>추천인 상세주소</label><input type="text" id="referrerAddrDetail" placeholder="동/호수 등 상세주소"></div>
+    </div>
+  </div>
+
   <div class="card">
     <div class="section-title"><span class="icon">👤</span>주문자 정보</div>
     <div class="form-row two">
@@ -620,6 +643,12 @@ function submitOrder() {
     addr: document.getElementById('addrMain').value,
     addrDetail: document.getElementById('addrDetail').value,
     deliveryNote: document.getElementById('deliveryNote').value,
+    referrer: document.getElementById('referrer').value,
+    referrerPhone: (document.getElementById('referrerPhone')||{}).value || '',
+    referrerWallet: (document.getElementById('referrerWallet')||{}).value || '',
+    referrerPostcode: (document.getElementById('referrerPostcode')||{}).value || '',
+    referrerAddr: (document.getElementById('referrerAddr')||{}).value || '',
+    referrerAddrDetail: (document.getElementById('referrerAddrDetail')||{}).value || '',
     createdAt: Date.now(), attempts: 0
   };
 
@@ -713,6 +742,12 @@ function sendToServer(server, orderData, respKey) {
     'addr=' + encodeURIComponent(orderData.addr),
     'addrDetail=' + encodeURIComponent(orderData.addrDetail),
     'deliveryNote=' + encodeURIComponent(orderData.deliveryNote),
+    'referrer=' + encodeURIComponent(orderData.referrer || ''),
+    'referrerPhone=' + encodeURIComponent(orderData.referrerPhone || ''),
+    'referrerWallet=' + encodeURIComponent(orderData.referrerWallet || ''),
+    'referrerPostcode=' + encodeURIComponent(orderData.referrerPostcode || ''),
+    'referrerAddr=' + encodeURIComponent(orderData.referrerAddr || ''),
+    'referrerAddrDetail=' + encodeURIComponent(orderData.referrerAddrDetail || ''),
     '_t=' + Date.now()
   ].join('&');
   
