@@ -1,10 +1,15 @@
 /**
  * ============================================================
- * 오륜 미네랄 주문 시스템 v3.1
+ * 오륜 미네랄 주문 시스템 v3.3 (최종 배포본)
  * ============================================================
- * 
- * 변경사항: searchOrders에 txid, dmaxWallet 반환 추가
- *          (고객이 주문조회 시 자신의 TxID/지갑주소 확인 가능)
+ *
+ * v3.3 변경사항
+ *  - 추천인 이벤트 기능 제거 (주문서 입력란·저장·추천인배송 기록)
+ *    ※ 시트에 이미 있는 '추천인' 열·'추천인배송' 시트와 그 데이터는 건드리지 않음
+ *  - 시트 열 구조가 어떤 상태든(추천인/오류사유 열 유무) 안전하게 동작
+ *  - 완료 이동 시 오류사유 등 추가 열 값도 제목 기준으로 함께 이동
+ *  - 유실주문 복구의 '열 수 불일치' 오류 수정
+ *  - ping 응답에 버전 표시 / 메뉴에 권한 점검·신규주문 진단 추가
  * 
  * ★ 기존 코드를 전부 지우고 이 코드를 통째로 붙여넣으세요 ★
  * 
@@ -41,6 +46,7 @@
 //    3) 스프레드시트 상단 '📦 주문관리' 메뉴 > '지갑 상태 재계산' 1회 실행
 //       (기존 지갑들의 주문가능수량 수식을 평소 기준으로 되돌림)
 // ------------------------------------------------------------
+var APP_VERSION = '3.3';                     // ← 배포 버전 (ping·화면 하단에서 확인)
 var PROMO_ACTIVE = true;                      // ← 프로모션 기간이면 true, 끝나면 false
 var PROMO_START  = { y: 2026, m: 10, d: 17 }; // ← 프로모션 적용 시작일(주문일 기준)
 var PROMO_EXCLUDE_SHEET = '프로모션제외';      // ← 프로모션에서 제외할 지갑주소 명단 시트
@@ -95,7 +101,7 @@ function doGet(e) {
     } else if (action === 'notify') {
       result = handleNotification(e.parameter);
     } else if (action === 'ping') {
-      result = { success: true, server: 'main', timestamp: new Date().toISOString() };
+      result = { success: true, server: 'main', version: APP_VERSION, timestamp: new Date().toISOString() };
     } else if (action === 'staking') {
       // ★ 지갑주소로 스테이킹/주문가능 수량 조회
       var sinfo = getStakingInfo(e.parameter.wallet);
@@ -190,9 +196,7 @@ function detectColumns(sheet) {
   var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   
   if (lastCol >= 18 && String(headers[4] || '').trim() === '주문수량') {
-    // 추천인(이벤트) 열: 19번째(S열)에 '추천인' 헤더가 있을 때만 인식 → 기존 18열 시트 호환
-    var hasRef = (lastCol >= 19 && String(headers[18] || '').trim() === '추천인');
-    // 오류사유 열: 헤더 위치를 '오류사유'로 탐색 (보통 20번째 T열). 추천인과 자리 겹침 방지
+    // 오류사유 열: 위치가 시트마다 다를 수 있어 제목('오류사유')으로 찾음
     var errIdx = -1;
     for (var hc = 18; hc < lastCol; hc++) {
       if (String(headers[hc] || '').trim() === '오류사유') { errIdx = hc; break; }
@@ -204,7 +208,6 @@ function detectColumns(sheet) {
       receiverName: 10, receiverPhone: 11,
       postcode: 12, address: 13, deliveryNote: 14,
       courier: 15, tracking: 16, shippingDate: 17,
-      referrer: hasRef ? 18 : -1,
       errorReason: errIdx,
       totalCols: Math.max(lastCol, 18)
     };
@@ -217,7 +220,6 @@ function detectColumns(sheet) {
     receiverName: 9, receiverPhone: 10,
     postcode: 11, address: 12, deliveryNote: 13,
     courier: 14, tracking: 15, shippingDate: 16,
-    referrer: -1,
     errorReason: -1,
     totalCols: 17
   };
@@ -318,11 +320,6 @@ function saveOrder(p) {
       ];
     }
 
-    // ★ 확장 열(추천인/오류사유)을 시트 구조(totalCols)에 맞춰 채움
-    //   · 추천인: 첫 분할행에만 이름 기록  · 오류사유: 신규 주문은 항상 공란(관리자 수기 입력용)
-    while (rowData.length < col.totalCols) rowData.push('');
-    if (col.referrer >= 0) rowData[col.referrer] = (c === 0) ? (p.referrer || '') : '';
-
     sheet.appendRow(rowData);
     
     var lastRow = sheet.getLastRow();
@@ -354,13 +351,6 @@ function saveOrder(p) {
     } catch(e) {
       Logger.log('지갑 추적 오류: ' + e.toString());
     }
-  }
-
-  // 🎁 추천인 이벤트: 추천인 정보가 있으면 '추천인배송' 시트에 보상 줄 생성 (주문 저장과 독립)
-  try {
-    appendReferralReward(p, baseOrderNum, timestamp);
-  } catch(e) {
-    Logger.log('추천인배송 기록 오류: ' + e.toString());
   }
 
   return {
@@ -665,6 +655,46 @@ function onEdit(e) {
 }
 
 // ──────────────────────────────────────
+// 추가 열(19번째 이후: 오류사유 등) 제목 기준 매핑
+//   원본 시트의 추가 열 제목을 대상 시트에서 찾고, 없으면 대상 끝에 같은 제목으로 만든다.
+//   반환: [[원본인덱스, 대상인덱스], ...]
+// ──────────────────────────────────────
+function buildExtraMap_(srcSheet, tgtSheet) {
+  var sCols = srcSheet.getLastColumn();
+  if (sCols <= 18) return [];
+  var sh = srcSheet.getRange(1, 1, 1, sCols).getValues()[0];
+  var tCols = Math.max(tgtSheet.getLastColumn(), 18);
+  var th = tgtSheet.getRange(1, 1, 1, tCols).getValues()[0];
+  var map = [];
+  for (var i = 18; i < sCols; i++) {
+    var name = String(sh[i] || '').trim();
+    if (!name) continue;
+    var j = -1;
+    for (var k = 18; k < th.length; k++) if (String(th[k] || '').trim() === name) { j = k; break; }
+    if (j < 0) {
+      j = Math.max(th.length, 18);
+      if (tgtSheet.getMaxColumns() < j + 1) tgtSheet.insertColumnsAfter(tgtSheet.getMaxColumns(), j + 1 - tgtSheet.getMaxColumns());
+      tgtSheet.getRange(1, j + 1).setValue(name).setFontWeight('bold');
+      th[j] = name;
+    }
+    map.push([i, j]);
+  }
+  return map;
+}
+
+// 원본 행 → 대상 시트용 행 (기본 18칸 + 매핑된 추가 열)
+function toTargetRow_(row, extraMap) {
+  var out = row.slice(0, 18);
+  while (out.length < 18) out.push('');
+  for (var m = 0; m < extraMap.length; m++) {
+    var t = extraMap[m][1];
+    while (out.length <= t) out.push('');
+    out[t] = row[extraMap[m][0]];
+  }
+  return out;
+}
+
+// ──────────────────────────────────────
 // 지정한 행 범위만 완료로 이동 (onEdit 전용 — 편집한 행만)
 //   startRow~endRow 안에서 '송장번호가 있는' 행만 이동. 다른 행은 손대지 않음.
 // ──────────────────────────────────────
@@ -696,6 +726,7 @@ function moveTrackingRows(sheet, startRow, endRow) {
     var data = sourceSheet.getRange(startRow, 1, n, col.totalCols).getValues();
     var disp = sourceSheet.getRange(startRow, 1, n, col.totalCols).getDisplayValues();
 
+    var extraMap = buildExtraMap_(sourceSheet, targetSheet);
     var rowsToDelete = [];
     var moved = 0;
     for (var i = n - 1; i >= 0; i--) {
@@ -712,7 +743,7 @@ function moveTrackingRows(sheet, startRow, endRow) {
       row[col.tracking] = trackText.replace(/\.0$/, '');
       row[2] = '배송중';
       row[col.shippingDate] = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
-      targetSheet.appendRow(row);
+      targetSheet.appendRow(toTargetRow_(row, extraMap));
       targetSheet.getRange(targetSheet.getLastRow(), col.tracking + 1)
         .setNumberFormat('@').setValue(row[col.tracking]);
       completedOrders[orderNumber] = true;
@@ -760,6 +791,7 @@ function moveStuckOrders() {
       completedOrders[completedData[c][0]] = true;
     }
 
+    var extraMap = buildExtraMap_(sourceSheet, targetSheet);
     var rowsToDelete = [];
     var movedCount = 0;
 
@@ -785,7 +817,7 @@ function moveStuckOrders() {
       row[2] = '배송중';
       row[col.shippingDate] = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
 
-      targetSheet.appendRow(row);
+      targetSheet.appendRow(toTargetRow_(row, extraMap));
       // 송장번호 텍스트 서식 보존 (숫자 변환 방지)
       targetSheet.getRange(targetSheet.getLastRow(), col.tracking + 1)
         .setNumberFormat('@').setValue(row[col.tracking]);
@@ -881,7 +913,7 @@ function getHeaders() {
     '주문번호','접수시간','주문상태','송금일시','주문수량','송금금액',
     '입금내역','DMAX지갑','주문자이름','주문자전화',
     '수령인이름','수령인전화','우편번호','주소',
-    '배송요청','택배사','운송장번호','발송날짜','추천인','오류사유'
+    '배송요청','택배사','운송장번호','발송날짜'
   ];
 }
 
@@ -1770,196 +1802,90 @@ function recoverLostOrders() {
   );
 }
 
-// 🎁 추천인(이벤트) 열을 신규주문·완료 시트의 19번째(S열)에 추가 (1회 실행)
-function addReferrerColumn() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var done = [];
-  ['신규주문', '완료'].forEach(function(nm) {
-    var sh = ss.getSheetByName(nm);
-    if (!sh) return;
-    var lastCol = sh.getLastColumn();
-    var headers = sh.getRange(1, 1, 1, Math.max(lastCol, 1)).getValues()[0];
-    for (var i = 0; i < headers.length; i++) {
-      if (String(headers[i] || '').trim() === '추천인') return; // 이미 있으면 skip
-    }
-    if (sh.getMaxColumns() < 19) sh.insertColumnsAfter(sh.getMaxColumns(), 19 - sh.getMaxColumns());
-    // ★ S열에 이미 다른 열(예: 오류사유)이 있으면 덮어쓰지 않고 새 열을 끼워 넣음 → 기존 데이터 보존
-    if (String(sh.getRange(1, 19).getValue() || '').trim() !== '') sh.insertColumnBefore(19);
-    sh.getRange(1, 19).setValue('추천인').setFontWeight('bold').setBackground('#e8f5e9');
-    done.push(nm);
-  });
-  SpreadsheetApp.getUi().alert('추천인 열 추가 완료\n\n적용 시트: ' + (done.length ? done.join(', ') : '없음(이미 있음)') +
-    '\n위치: S열(19번째). 이제 신규 주문부터 추천인 이름이 저장됩니다.');
-}
-
-// 🛠 오류사유 열을 신규주문·완료·오주문 시트의 20번째(T열)에 추가 (1회 실행)
-//   · 추천인(S열)과 자리가 겹치지 않도록 '오류사유'를 T열에 별도 확보
-//   · 오주문 시트는 기존 S열(옛 사유)을 T열로 이관 (옛 데이터 보존)
+// ──────────────────────────────────────
+// 🛠 오류사유 열 추가 (1회 실행) — 신규주문·완료·오주문
+//   · 이미 '오류사유' 제목이 있으면 건너뜀
+//   · 없으면 마지막 열 다음 칸에 만든다 (기존 열·데이터를 덮어쓰지 않음)
+//   · 오주문: 옛 사유가 S열에 '제목 없이' 들어있으면, 데이터 이동 없이 S열에 제목만 붙임
+// ──────────────────────────────────────
 function addErrorReasonColumn() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var done = [];
-  var migrated = 0;
   ['신규주문', '완료', '오주문'].forEach(function(nm) {
     var sh = ss.getSheetByName(nm);
     if (!sh) return;
-    var lastCol = sh.getLastColumn();
-    var headers = sh.getRange(1, 1, 1, Math.max(lastCol, 1)).getValues()[0];
+    var lastCol = Math.max(sh.getLastColumn(), 18);
+    var headers = sh.getRange(1, 1, 1, lastCol).getValues()[0];
     for (var i = 0; i < headers.length; i++) {
-      if (String(headers[i] || '').trim() === '오류사유') return; // 이미 있으면 skip
+      if (String(headers[i] || '').trim() === '오류사유') return;
     }
-    if (sh.getMaxColumns() < 20) sh.insertColumnsAfter(sh.getMaxColumns(), 20 - sh.getMaxColumns());
-    sh.getRange(1, 20).setValue('오류사유').setFontWeight('bold').setBackground('#ffebee');
-
-    // 오주문: 기존 S열(19번째) 사유 → T열(20번째)로 이관 (T가 비어있는 행만)
-    if (nm === '오주문') {
-      var lr = sh.getLastRow();
-      if (lr > 1) {
-        var sVals = sh.getRange(2, 19, lr - 1, 1).getValues();
-        var tVals = sh.getRange(2, 20, lr - 1, 1).getValues();
-        var out = [];
-        for (var r = 0; r < sVals.length; r++) {
-          var sv = String(sVals[r][0] || '').trim();
-          var tv = String(tVals[r][0] || '').trim();
-          if (!tv && sv) { out.push([sVals[r][0]]); migrated++; }
-          else out.push([tVals[r][0]]);
-        }
-        sh.getRange(2, 20, out.length, 1).setValues(out);
-      }
-    }
-    done.push(nm);
+    var target = lastCol + 1;
+    if (nm === '오주문' && lastCol >= 19 && String(headers[18] || '').trim() === '') target = 19;
+    if (sh.getMaxColumns() < target) sh.insertColumnsAfter(sh.getMaxColumns(), target - sh.getMaxColumns());
+    sh.getRange(1, target).setValue('오류사유').setFontWeight('bold').setBackground('#ffebee');
+    done.push(nm + '(' + target + '번째 열)');
   });
-  SpreadsheetApp.getUi().alert('오류사유 열 추가 완료\n\n' +
-    '적용 시트: ' + (done.length ? done.join(', ') : '없음(이미 있음)') + '\n' +
-    '위치: T열(20번째) = 오류사유\n\n' +
-    (migrated ? ('· 오주문 기존 사유 ' + migrated + '건을 S열 → T열로 옮겼습니다.\n  (최근 신규주문에서 옮겨온 건은 S열에 추천인 이름이 있을 수 있으니, 오주문 시트의 최근 행만 한 번 확인해 주세요)\n\n') : '') +
-    '· 이제 주문오류 사유는 T열(오류사유)에 적으면 고객 조회화면에 표시됩니다.\n' +
-    '· 추천인은 S열 그대로 유지됩니다.');
+  SpreadsheetApp.getUi().alert('오류사유 열 정리 완료\n\n' +
+    (done.length ? '추가: ' + done.join(', ') : '모든 시트에 이미 있습니다.') +
+    '\n\n· 주문오류 사유는 오주문 시트의 \'오류사유\' 열에 적으면 고객 조회화면에 표시됩니다.');
 }
 
-// ══════════════════════════════════════════════════════════════
-// 🎁 추천인배송 (이벤트) — 별도 시트로 독립 관리
-//   · 신규주문은 평소대로 신규주문 → 완료 로 흐른다.
-//   · 추천인 보상 배송은 '추천인배송' 시트에서 자기만의 송장·완료 흐름을 가진다.
-//   · 완료 이동(moveStuckOrders)은 신규주문→완료만 건드리므로 이 시트는 절대 같이 안 넘어감.
-//   · E/H열: 신규·기존 지갑 자동판정, J열: 스테이킹 자동조회, K열: 보상병수 자동계산(1,000불당 2병)
-// ══════════════════════════════════════════════════════════════
-var REFERRAL_SHEET = '추천인배송';
-
-function getReferralHeaders_() {
-  return [
-    '접수시간', '연결주문번호', '신규주문자이름', '신규지갑주소', '신규여부',
-    '추천인이름', '추천인지갑주소', '기주문자확인', '추천인총주문수량',
-    '신규스테이킹금액', '보상병수',
-    '추천인우편번호', '추천인받을주소', '추천인상세주소', '추천인연락처',
-    '상태', '송장번호', '발송날짜', '비고'
-  ];
+// ──────────────────────────────────────
+// 🔐 권한 점검 — 메뉴 또는 편집기에서 실행. 전부 ✅여야 정상
+// ──────────────────────────────────────
+function checkPermissions() {
+  var r = [];
+  try { SpreadsheetApp.getActiveSpreadsheet().getName(); r.push('✅ 원본 시트 읽기'); }
+  catch (e) { r.push('❌ 원본 시트: ' + e.message); }
+  try { SpreadsheetApp.openById(BACKUP_SHEET_ID).getName(); r.push('✅ 백업 시트 열기'); }
+  catch (e) { r.push('❌ 백업 시트: ' + e.message); }
+  try { MailApp.getRemainingDailyQuota(); r.push('✅ 메일 발송'); }
+  catch (e) { r.push('❌ 메일: ' + e.message); }
+  try { ScriptApp.getProjectTriggers(); r.push('✅ 트리거'); }
+  catch (e) { r.push('❌ 트리거: ' + e.message); }
+  var msg = '권한 점검 (v' + APP_VERSION + ')\n\n' + r.join('\n');
+  Logger.log(msg);
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) {}
 }
 
-function createReferralSheet_() {
+// ──────────────────────────────────────
+// 🔎 신규주문 진단 — 주문이 어디에 쌓이는지 확인
+// ──────────────────────────────────────
+function diagnoseOrders() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName(REFERRAL_SHEET);
-  if (!sh) sh = ss.insertSheet(REFERRAL_SHEET);
-  var headers = getReferralHeaders_();
-  sh.getRange(1, 1, 1, headers.length).setValues([headers])
-    .setFontWeight('bold').setBackground('#fff3e0');
-  sh.setFrozenRows(1);
-  // 상태 드롭다운 (P열 = 16번째)
-  var rule = SpreadsheetApp.newDataValidation()
-    .requireValueInList(['보상대기', '스테이킹확인', '발송준비', '배송중', '완료', '보류'], true)
-    .setAllowInvalid(true).build();
-  sh.getRange(2, 16, Math.max(sh.getMaxRows() - 1, 1), 1).setDataValidation(rule);
-  try {
-    sh.setColumnWidth(4, 300);   // 신규지갑
-    sh.setColumnWidth(7, 300);   // 추천인지갑
-    sh.setColumnWidth(13, 240);  // 받을주소
-  } catch (e) {}
-  return sh;
-}
-
-// 메뉴용: 추천인배송 시트 생성/정비
-function createReferralSheetMenu_() {
-  var sh = createReferralSheet_();
-  SpreadsheetApp.getUi().alert('추천인배송 시트 준비 완료\n\n' +
-    '시트명: ' + REFERRAL_SHEET + '\n\n' +
-    '· 주문서에서 추천인을 입력한 주문부터 이 시트에 한 줄씩 쌓입니다.\n' +
-    '· E열(신규여부)·H열(기주문자확인): 지갑주소로 자동 판정\n' +
-    '· J열(신규스테이킹금액): 지갑추적 시트에서 자동 조회 (스테이킹 확인 후 채워짐)\n' +
-    '· K열(보상병수): 1,000불당 2병 자동계산\n' +
-    '· 이 시트는 완료 이동과 무관 → 추천인 배송은 여기서 따로 처리하세요.');
-}
-
-// 특정 행에 자동판정/자동계산 수식 설정
-function setReferralFormulas_(sh, r) {
-  var zt = "'지갑추적'";
-  sh.getRange(r, 5).setFormula(
-    '=IF($D' + r + '="","",IFERROR(IF(VLOOKUP($D' + r + ',' + zt + '!$A:$D,4,FALSE)<=1,"✅신규","⚠️기존 "&VLOOKUP($D' + r + ',' + zt + '!$A:$D,4,FALSE)&"회"),"✅신규(미등록)"))'
-  );
-  sh.getRange(r, 8).setFormula(
-    '=IF($G' + r + '="","",IFERROR("✅기존 "&VLOOKUP($G' + r + ',' + zt + '!$A:$D,4,FALSE)&"회","❌기록없음(기주문 아님)"))'
-  );
-  sh.getRange(r, 9).setFormula(
-    '=IF($G' + r + '="","",IFERROR(VLOOKUP($G' + r + ',' + zt + '!$A:$E,5,FALSE),0))'
-  );
-  sh.getRange(r, 10).setFormula(
-    '=IF($D' + r + '="","",IFERROR(VLOOKUP($D' + r + ',' + zt + '!$A:$G,7,FALSE),""))'
-  );
-  sh.getRange(r, 11).setFormula(
-    '=IF($J' + r + '="","",FLOOR($J' + r + '/1000)*2)'
-  );
-}
-
-// 주문 저장 시 호출: 추천인 정보가 있으면 추천인배송 시트에 보상 줄 1건 생성
-function appendReferralReward(p, baseOrderNum, timestamp) {
-  var refName = (p.referrer || '').trim();
-  var refWallet = (p.referrerWallet || '').trim();
-  // 추천인 정보가 사실상 없으면 생성하지 않음
-  if (!refName && !refWallet) return;
-
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName(REFERRAL_SHEET);
-  if (!sh) sh = createReferralSheet_();
-
-  var refPhone = (p.referrerPhone || '').trim();
-  var refPost  = (p.referrerPostcode || '').trim();
-  var refAddr  = (p.referrerAddr || '').trim();
-  var refAddrD = (p.referrerAddrDetail || '').trim();
-
-  var newWallet = (p.dmaxWallet || '').trim();
-  var newName   = (p.ordererName || '').trim();
-
-  var row = [
-    timestamp, baseOrderNum, newName, newWallet, '',
-    refName, refWallet, '', '',
-    '', '',
-    refPost, refAddr, refAddrD, refPhone,
-    '보상대기', '', '', ''
-  ];
-  sh.appendRow(row);
-  var r = sh.getLastRow();
-  setReferralFormulas_(sh, r);
-
-  // 지갑주소 bscscan 하이퍼링크
-  try {
-    if (newWallet.indexOf('0x') === 0) {
-      sh.getRange(r, 4).setRichTextValue(
-        SpreadsheetApp.newRichTextValue().setText(newWallet)
-          .setLinkUrl('https://bscscan.com/address/' + newWallet).build());
-    }
-    if (refWallet.indexOf('0x') === 0) {
-      sh.getRange(r, 7).setRichTextValue(
-        SpreadsheetApp.newRichTextValue().setText(refWallet)
-          .setLinkUrl('https://bscscan.com/address/' + refWallet).build());
-    }
-  } catch (e) {}
+  var L = [];
+  L.push('버전: v' + APP_VERSION);
+  L.push('① 이 스크립트가 쓰는 파일: ' + ss.getName());
+  L.push('   주소: ' + ss.getUrl());
+  var sh = ss.getSheetByName('신규주문');
+  if (!sh) { L.push('❌ 신규주문 시트 없음'); }
+  else if (sh.getLastRow() <= 1) { L.push('② 신규주문에 주문 없음'); }
+  else {
+    var last = sh.getLastRow(), lastCol = sh.getLastColumn();
+    var v = sh.getRange(1, 1, last, lastCol).getDisplayValues();
+    var lastOrder = 0;
+    for (var i = v.length - 1; i >= 1; i--) if (String(v[i][0]).trim()) { lastOrder = i + 1; break; }
+    L.push('② 시트 마지막 행: ' + last + ' / 주문번호 있는 마지막 행: ' + lastOrder +
+           (lastOrder ? ' (' + v[lastOrder - 1][0] + ', ' + v[lastOrder - 1][1] + ')' : ''));
+    var stray = '';
+    for (var r = lastOrder; r < v.length && !stray; r++) for (var c = 0; c < lastCol; c++)
+      if (String(v[r][c]).trim()) { stray = (r + 1) + '행 ' + (c + 1) + '열 "' + v[r][c] + '"'; break; }
+    L.push(stray ? '⚠️ 주문 아래쪽에 값이 있음: ' + stray + ' → 새 주문이 그 아래로 붙을 수 있음' : '③ 주문 아래쪽은 비어 있음 (정상)');
+    L.push('④ 열 제목(19번째~): ' + (lastCol > 18 ? v[0].slice(18).join(' | ') : '없음'));
+  }
+  var msg = '신규주문 진단\n\n' + L.join('\n');
+  Logger.log(msg);
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) {}
 }
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('📦 주문관리')
     .addItem('🚚 송장번호 즉시 완료처리', 'sweepTrackingNow')
     .addItem('⚙️ 자동 이동 타이머 제거(1회)', 'removeAutoCompleteTriggers')
-    .addItem('🎁 추천인 열 추가(1회)', 'addReferrerColumn')
-    .addItem('🎁 추천인배송 시트 생성(1회)', 'createReferralSheetMenu_')
     .addItem('🛠 오류사유 열 추가(1회)', 'addErrorReasonColumn')
+    .addSeparator()
+    .addItem('🔐 권한 점검', 'checkPermissions')
+    .addItem('🔎 신규주문 진단', 'diagnoseOrders')
     .addSeparator()
     .addItem('🛟 유실주문 복구 검사 (백업 대조)', 'recoverLostOrders')
     .addSeparator()
@@ -1988,20 +1914,4 @@ function testWallet2() {
   } catch(e) {
     Logger.log('오류: ' + e.toString());
   }
-}
-
-// ──────────────────────────────────────
-// 🔐 권한 점검 (문제 생기면 편집기에서 실행 → 실행 로그에 전부 ✅인지 확인)
-// ──────────────────────────────────────
-function checkPermissions() {
-  var r = [];
-  try { SpreadsheetApp.getActiveSpreadsheet().getName(); r.push('✅ 원본 시트 읽기'); }
-  catch (e) { r.push('❌ 원본 시트: ' + e.message); }
-  try { SpreadsheetApp.openById(BACKUP_SHEET_ID).getName(); r.push('✅ 백업 시트 열기'); }
-  catch (e) { r.push('❌ 백업 시트: ' + e.message); }
-  try { MailApp.getRemainingDailyQuota(); r.push('✅ 메일 발송'); }
-  catch (e) { r.push('❌ 메일: ' + e.message); }
-  try { ScriptApp.getProjectTriggers(); r.push('✅ 트리거'); }
-  catch (e) { r.push('❌ 트리거: ' + e.message); }
-  Logger.log('\n' + r.join('\n'));
 }
